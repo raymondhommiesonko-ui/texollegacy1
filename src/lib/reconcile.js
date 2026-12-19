@@ -1,6 +1,12 @@
 // src/lib/reconcile.js
 import { supabase } from '../supabase'
 
+/**
+ * Statement timestamps arrive 2 hours behind real portal time (EAT),
+ * so we shift them forward by +2h before storing.
+ */
+const TWO_HOURS_MS = 2 * 60 * 60 * 1000
+
 /** Parse "Transaction ID,Amount,Time" CSV → array of rows */
 export function parseStatementCsv(text) {
   const lines = text
@@ -25,7 +31,7 @@ export function parseStatementCsv(text) {
     if (!txn_id || !amount || !timeRaw) continue
 
     // Parse "2026-10-15 15:22:33" as Uganda time → ISO UTC
-    // Uganda = UTC+3 → subtract 3 hours
+    // Uganda = UTC+3 → subtract 3 hours to get UTC
     const m = timeRaw.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/)
     if (!m) continue
     const [, Y, Mo, D, h, mi, s = '00'] = m
@@ -83,17 +89,24 @@ export async function reconcileStatement({
 
   if (newRows.length > 0) {
     // Supabase bulk insert — build the payload
-    const payload = newRows.map(r => ({
-      txn_id: String(r.txn_id),
-      amount: Number(r.amount),
-      station_id: stationId,
-      provider,
-      received_at: r.received_at,
-      status: 'pending_claim',
-      source: 'reconcile',
-      reconciled_at: now,
-      reconciled_by: userId,
-    }))
+    const payload = newRows.map(r => {
+      // +2h correction: statement times are 2h behind real portal time
+      const correctedTime = new Date(
+        new Date(r.received_at).getTime() + TWO_HOURS_MS
+      ).toISOString()
+
+      return {
+        txn_id: String(r.txn_id),
+        amount: Number(r.amount),
+        station_id: stationId,
+        provider,
+        received_at: correctedTime,
+        status: 'pending_claim',
+        source: 'reconcile',
+        reconciled_at: now,
+        reconciled_by: userId,
+      }
+    })
 
     // Insert in chunks of 500
     for (let i = 0; i < payload.length; i += 500) {
@@ -114,7 +127,6 @@ export async function reconcileStatement({
         .update({
           reconciled_at: now,
           reconciled_by: userId,
-          // keep source as-is if it was 'sms', but mark reconciled
         })
         .eq('station_id', stationId)
         .eq('provider', provider)
@@ -123,10 +135,12 @@ export async function reconcileStatement({
   }
 
   // 4. Portal-only: rows in portal (this provider + this date window) not in the statement
-  //    We use the statement's time range as the window.
+  //    IMPORTANT: use the same +2h shifted times as the inserted rows so the window matches.
   let portalOnlyCount = 0
   if (rows.length > 0) {
-    const times = rows.map(r => r.received_at).sort()
+    const times = rows
+      .map(r => new Date(new Date(r.received_at).getTime() + TWO_HOURS_MS).toISOString())
+      .sort()
     const minT = times[0]
     const maxT = times[times.length - 1]
     const { data: portalRows } = await supabase
@@ -164,7 +178,7 @@ export async function reconcileStatement({
 
 /**
  * Deletes transactions that were just inserted via reconcile (Immediate Undo).
- * Only deletes 'pending_claim' rows from the 'reconcile' source 
+ * Only deletes 'pending_claim' rows from the 'reconcile' source
  * that match the exact time window and provider of the mistake.
  */
 export async function deleteReconciledBatch({
@@ -190,7 +204,7 @@ export async function deleteReconciledBatch({
     .lte('received_at', maxTime)
 
   if (error) throw error
-  
+
   return count
 }
 
@@ -220,14 +234,11 @@ export async function deleteReconciliationRun(runId, stationId) {
   if (!run) throw new Error('Reconciliation run not found')
 
   // 2. Delete the transactions that were inserted by this run.
-  // We use the exact day of the run's creation to safely bypass timezone glitches.
   const runDate = new Date(run.created_at)
-  
-  // Set to start of the day (00:00:00)
+
   const startOfDay = new Date(runDate)
   startOfDay.setUTCHours(0, 0, 0, 0)
-  
-  // Set to end of the day (23:59:59.999)
+
   const endOfDay = new Date(runDate)
   endOfDay.setUTCHours(23, 59, 59, 999)
 

@@ -1,14 +1,16 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import ExcelJS from 'exceljs'
 import { supabase } from '../supabase'
 import { todayEAT, timeEAT, eatToISO, addDaysEAT } from '../lib/time'
-import { 
-  parseStatementCsv, 
-  reconcileStatement, 
+import {
+  parseStatementCsv,
+  reconcileStatement,
   deleteReconciledBatch,
   getRecentReconciliations,
   deleteReconciliationRun
 } from '../lib/reconcile'
+
+const TWO_HOURS_MS = 2 * 60 * 60 * 1000
 
 export default function Transactions({ profile }) {
   const user = profile.user
@@ -31,13 +33,16 @@ export default function Transactions({ profile }) {
   const [firstLoad, setFirstLoad] = useState(true)
   const [onShift, setOnShift] = useState(true)
   const [errorMsg, setErrorMsg] = useState('')
-  
+  const [live, setLive] = useState(false)
+  const [lastSync, setLastSync] = useState(null)
+
   // Attendance State
   const [attendanceId, setAttendanceId] = useState(null)
   const [isClockedIn, setIsClockedIn] = useState(false)
   const [checkingAttendance, setCheckingAttendance] = useState(true)
 
   const [openReassign, setOpenReassign] = useState(null)
+  const [openUnassign, setOpenUnassign] = useState(null)
   const [openClaim, setOpenClaim] = useState(null)
   const [openReconcile, setOpenReconcile] = useState(false)
   const [openManageImports, setOpenManageImports] = useState(false)
@@ -60,12 +65,14 @@ export default function Transactions({ profile }) {
     return () => clearTimeout(t)
   }, [filter])
 
+  const loadSeq = useRef(0)
+
   // Check Attendance Status
   useEffect(() => {
     async function checkAttendance() {
       setCheckingAttendance(true)
       const today = new Date().toISOString().slice(0, 10)
-      
+
       const { data } = await supabase
         .from('attendance')
         .select('id, clock_in_at')
@@ -74,7 +81,7 @@ export default function Transactions({ profile }) {
         .gte('clock_in_at', today + 'T00:00:00')
         .order('clock_in_at', { ascending: false })
         .limit(1)
-      
+
       if (data && data.length > 0) {
         setAttendanceId(data[0].id)
         setIsClockedIn(true)
@@ -117,7 +124,8 @@ export default function Transactions({ profile }) {
     }
   }
 
-  async function loadTransactions() {
+  const loadTransactions = useCallback(async () => {
+    const seq = ++loadSeq.current
     setLoading(true)
     setErrorMsg('')
 
@@ -125,15 +133,16 @@ export default function Transactions({ profile }) {
       if (!canViewAll) {
         const { data: on } = await supabase.rpc('am_i_on_shift')
         if (!on) {
-          setRows([])
-          setOnShift(false)
-          setLoading(false)
+          if (seq === loadSeq.current) {
+            setRows([])
+            setOnShift(false)
+            setLoading(false)
+          }
           return
         }
       }
       setOnShift(true)
 
-      // Build date+time window
       const tf = debouncedFilter.timeFrom
       const tt = debouncedFilter.timeTo
       const fromDate = debouncedFilter.from
@@ -207,17 +216,110 @@ export default function Transactions({ profile }) {
         )
       }
 
-      setRows(result)
+      if (seq === loadSeq.current) {
+        setRows(result)
+        setLastSync(new Date())
+      }
     } catch (e) {
       console.error('Load transactions error:', e)
-      setErrorMsg(e.message || 'Could not load transactions')
+      if (seq === loadSeq.current) setErrorMsg(e.message || 'Could not load transactions')
     }
-    setLoading(false)
-    setFirstLoad(false)
-  }
+    if (seq === loadSeq.current) {
+      setLoading(false)
+      setFirstLoad(false)
+    }
+  }, [debouncedFilter, canViewAll, user.id, user.station_id])
 
   useEffect(() => { loadStaffCodes() }, [user.station_id])
-  useEffect(() => { loadTransactions() }, [user.station_id, debouncedFilter])
+  useEffect(() => { loadTransactions() }, [loadTransactions])
+
+  // ============================================================
+  // REALTIME: live updates for transactions + attendance
+  // ============================================================
+  useEffect(() => {
+    if (!user.station_id) return
+
+    let reloadTimer = null
+    const scheduleReload = () => {
+      if (reloadTimer) clearTimeout(reloadTimer)
+      reloadTimer = setTimeout(() => { loadTransactions() }, 250)
+    }
+
+    const channel = supabase
+      .channel(`live-txns-${user.station_id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'transactions',
+          filter: `station_id=eq.${user.station_id}`,
+        },
+        (payload) => {
+          setRows(prev => {
+            if (!prev.length) return prev
+            if (payload.eventType === 'UPDATE') {
+              const next = payload.new
+              return prev.map(r =>
+                r.id === next.id ? { ...r, ...next } : r
+              )
+            }
+            if (payload.eventType === 'INSERT') {
+              return prev.some(r => r.id === payload.new.id)
+                ? prev
+                : [payload.new, ...prev]
+            }
+            if (payload.eventType === 'DELETE') {
+              return prev.filter(r => r.id !== payload.old.id)
+            }
+            return prev
+          })
+          scheduleReload()
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'attendance',
+          filter: `user_id=eq.${user.id}`,
+        },
+        () => {
+          ;(async () => {
+            const today = new Date().toISOString().slice(0, 10)
+            const { data } = await supabase
+              .from('attendance')
+              .select('id, clock_in_at')
+              .eq('user_id', user.id)
+              .is('clock_out_at', null)
+              .gte('clock_in_at', today + 'T00:00:00')
+              .order('clock_in_at', { ascending: false })
+              .limit(1)
+            if (data && data.length > 0) {
+              setAttendanceId(data[0].id)
+              setIsClockedIn(true)
+            } else {
+              setAttendanceId(null)
+              setIsClockedIn(false)
+            }
+          })()
+        }
+      )
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          setLive(true)
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          setLive(false)
+        }
+      })
+
+    return () => {
+      if (reloadTimer) clearTimeout(reloadTimer)
+      supabase.removeChannel(channel)
+      setLive(false)
+    }
+  }, [user.station_id, user.id, loadTransactions])
 
   const stats = useMemo(() => {
     const total = rows.reduce((s, r) => s + Number(r.amount || 0), 0)
@@ -273,15 +375,19 @@ export default function Transactions({ profile }) {
       { key: 'time', width: 12 },
       { key: 'txn', width: 20 },
       { key: 'amount', width: 14 },
-      { key: 'sp', width: 3 },
+      { key: 'claimedBy', width: 24 },
       { key: 'name', width: 22 },
       { key: 'total', width: 16 },
+      { key: 'spacer', width: 3 },
+      { key: 'sumName', width: 24 },
+      { key: 'sumTotal', width: 16 },
     ]
 
     const header = sheet.getRow(1)
     header.getCell('A').value = 'TIME'
     header.getCell('B').value = 'TXN ID'
     header.getCell('C').value = 'AMOUNT'
+    header.getCell('D').value = 'CLAIMED BY'
     header.getCell('E').value = 'NAME'
     header.getCell('F').value = 'TOTAL'
     for (let i = 1; i <= 6; i++) {
@@ -292,32 +398,49 @@ export default function Transactions({ profile }) {
     }
     header.height = 22
 
+    // Data rows: A=time, B=txn, C=amount, D=claimed_by name, E=customer_name
     list.slice().reverse().forEach((r, i) => {
       const row = sheet.getRow(i + 2)
+
       row.getCell(1).value = timeEAT(r.received_at)
+
       row.getCell(2).value = String(r.txn_id)
       row.getCell(2).numFmt = '@'
+
       row.getCell(3).value = Number(r.amount || 0)
       row.getCell(3).numFmt = '#,##0'
+      row.getCell(3).alignment = { horizontal: 'right' }
 
       const sc = r.claimed_by ? staffCodes[r.claimed_by] : null
       const colorHex = sc?.color ? sc.color.replace('#', '').toUpperCase() : null
       if (colorHex) {
         row.getCell(3).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF' + colorHex } }
       }
-      row.getCell(3).alignment = { horizontal: 'right' }
+
+      // D: claimant name (who claimed it)
+      if (sc) {
+        row.getCell(4).value = `${sc.name} (${sc.code})`
+        row.getCell(4).font = { bold: true }
+      } else {
+        row.getCell(4).value = r.status === 'unclaimed' ? 'UNCLAIMED' : '—'
+        row.getCell(4).font = { italic: true, color: { argb: 'FF94A3B8' } }
+      }
+
+      // E: customer / statement name
+      row.getCell(5).value = r.customer_name || r.customer_phone || ''
     })
 
+    // Summary block moved to columns H/I so it never overwrites D/E data rows
     byAttendant.forEach((a, idx) => {
-      const row = sheet.getRow(3 + idx)
-      row.getCell(5).value = a.name
-      row.getCell(5).font = { bold: true, color: { argb: 'FFFFFFFF' } }
+      const row = sheet.getRow(2 + idx)
+      row.getCell(8).value = a.name
+      row.getCell(8).font = { bold: true, color: { argb: 'FFFFFFFF' } }
       const colorHex = a.color.replace('#', '').toUpperCase()
-      row.getCell(5).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF' + colorHex } }
-      row.getCell(6).value = a.total
-      row.getCell(6).numFmt = '#,##0'
-      row.getCell(6).font = { bold: true }
-      row.getCell(6).alignment = { horizontal: 'right' }
+      row.getCell(8).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF' + colorHex } }
+      row.getCell(9).value = a.total
+      row.getCell(9).numFmt = '#,##0'
+      row.getCell(9).font = { bold: true }
+      row.getCell(9).alignment = { horizontal: 'right' }
     })
 
     const totalRow = list.length + 2
@@ -368,9 +491,27 @@ export default function Transactions({ profile }) {
                 <i className="fas fa-sync fa-spin" /> refreshing…
               </span>
             )}
+            <span
+              title={live ? 'Live updates connected' : 'Live updates offline'}
+              style={{
+                display: 'inline-block',
+                marginLeft: 10,
+                width: 8,
+                height: 8,
+                borderRadius: '50%',
+                background: live ? '#10b981' : '#94a3b8',
+                boxShadow: live ? '0 0 0 4px rgba(16,185,129,0.18)' : 'none',
+                verticalAlign: 'middle',
+              }}
+            />
           </h3>
           <div className="sub">
             {stats.count} txn · UGX {stats.total.toLocaleString()} · {stats.claimed} claimed · {stats.unclaimed} unclaimed
+            {lastSync && (
+              <span style={{ marginLeft: 8, color: '#94a3b8' }}>
+                · synced {lastSync.toLocaleTimeString('en-GB', { hour12: false })}
+              </span>
+            )}
           </div>
         </div>
         <div className="txns-actions">
@@ -537,8 +678,8 @@ export default function Transactions({ profile }) {
                     </td>
                     <td>
                       {canClaim && isUnclaimed && !isClaimedByMe && (
-                        <button 
-                          className="btn-tiny success" 
+                        <button
+                          className="btn-tiny success"
                           onClick={() => {
                             if (!isClockedIn) {
                               alert("You must CLOCK IN before you can claim transactions. Please go to the Attendance page.")
@@ -552,9 +693,23 @@ export default function Transactions({ profile }) {
                         </button>
                       )}
                       {canReassign && r.status === 'claimed' && (
-                        <button className="btn-tiny" onClick={() => setOpenReassign(r)}>
-                          <i className="fas fa-user-edit" />
-                        </button>
+                        <>
+                          <button
+                            className="btn-tiny"
+                            onClick={() => setOpenReassign(r)}
+                            title="Reassign"
+                          >
+                            <i className="fas fa-user-edit" />
+                          </button>
+                          <button
+                            className="btn-tiny"
+                            style={{ marginLeft: 6, background: '#fef3c7', color: '#92400e', border: '1px solid #fcd34d' }}
+                            onClick={() => setOpenUnassign(r)}
+                            title="Unassign"
+                          >
+                            <i className="fas fa-user-minus" />
+                          </button>
+                        </>
                       )}
                     </td>
                   </tr>
@@ -576,6 +731,15 @@ export default function Transactions({ profile }) {
           staffCodes={staffCodes}
           onClose={() => setOpenReassign(null)}
           onSaved={async () => { setOpenReassign(null); await loadTransactions() }}
+        />
+      )}
+
+      {openUnassign && (
+        <UnassignModal
+          transaction={openUnassign}
+          staffCodes={staffCodes}
+          onClose={() => setOpenUnassign(null)}
+          onSaved={async () => { setOpenUnassign(null); await loadTransactions() }}
         />
       )}
 
@@ -601,8 +765,8 @@ export default function Transactions({ profile }) {
         <ManageImportsModal
           stationId={user.station_id}
           onClose={() => setOpenManageImports(false)}
-          onDeleted={async () => { 
-            await loadTransactions() 
+          onDeleted={async () => {
+            await loadTransactions()
           }}
         />
       )}
@@ -624,7 +788,7 @@ function ReassignModal({ transaction, staffCodes, onClose, onSaved }) {
     const { data, error } = await supabase.rpc('claim_transaction', {
       p_txn_id: transaction.txn_id,
       p_code: code.trim(),
-      // Reassignment doesn't pass attendanceId (handled by DB logic)
+      // No attendance id for reassign — the RPC role-check handles managers
     })
     setBusy(false)
     if (error) { setErr(error.message); return }
@@ -663,6 +827,53 @@ function ReassignModal({ transaction, staffCodes, onClose, onSaved }) {
 }
 
 /* ============================================================
+   UNASSIGN MODAL
+   ============================================================ */
+function UnassignModal({ transaction, staffCodes, onClose, onSaved }) {
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+
+  async function confirm() {
+    setBusy(true); setErr('')
+    const { data, error } = await supabase.rpc('unassign_transaction', {
+      p_txn_id: transaction.txn_id,
+    })
+    setBusy(false)
+    if (error) { setErr(error.message); return }
+    if (!data?.ok) { setErr(data?.error || 'Could not unassign'); return }
+    onSaved()
+  }
+
+  return (
+    <div className="modal-bg" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
+      <div className="modal">
+        <h3>Unassign transaction</h3>
+        <div className="modal-sub">
+          {transaction.txn_id} · UGX {Number(transaction.amount).toLocaleString()}
+        </div>
+        <div className="field-hint" style={{ marginBottom: 12 }}>
+          <i className="fas fa-info-circle" /> Currently claimed by{' '}
+          <strong>{staffCodes[transaction.claimed_by]?.name || 'unknown'}</strong>.
+          Unassigning will return it to <strong>pending_claim</strong> so any attendant can claim it again.
+        </div>
+        {err && <div className="auth-err">{err}</div>}
+        <div className="modal-actions">
+          <button className="btn-ghost-full" onClick={onClose}>Cancel</button>
+          <button
+            className="btn-primary-full"
+            onClick={confirm}
+            disabled={busy}
+            style={{ background: '#d97706' }}
+          >
+            {busy ? 'Unassigning…' : 'Unassign'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/* ============================================================
    CLAIM MODAL
    ============================================================ */
 function ClaimModal({ transaction, myCode, attendanceId, onClose, onSaved }) {
@@ -673,13 +884,13 @@ function ClaimModal({ transaction, myCode, attendanceId, onClose, onSaved }) {
   async function save() {
     if (!code.trim()) { setErr('Enter your 2-digit code'); return }
     setBusy(true); setErr('')
-    
+
     const { data, error } = await supabase.rpc('claim_transaction', {
       p_txn_id: transaction.txn_id,
       p_code: code.trim(),
-      p_attendance_id: attendanceId 
+      p_attendance_id: attendanceId
     })
-    
+
     setBusy(false)
     if (error) { setErr(error.message); return }
     if (!data?.ok) { setErr(data?.error || 'Could not claim'); return }
@@ -727,7 +938,8 @@ function ReconcileModal({ profile, onClose, onDone }) {
   const [deleting, setDeleting] = useState(false)
   const [err, setErr] = useState('')
   const [result, setResult] = useState(null)
-  
+
+  // Shifted window matching the +3h inserted rows (used for undo)
   const [timeWindow, setTimeWindow] = useState({ min: null, max: null })
 
   async function handleFile(f) {
@@ -737,12 +949,14 @@ function ReconcileModal({ profile, onClose, onDone }) {
       const text = await f.text()
       const rows = parseStatementCsv(text)
       setPreview(rows)
-      
+
       if (rows.length === 0) {
         setErr('No valid rows found in file')
       } else {
-        const times = rows.map(r => r.received_at).sort()
-        setTimeWindow({ min: times[0], max: times[times.length - 1] })
+        const shifted = rows
+          .map(r => new Date(new Date(r.received_at).getTime() + TWO_HOURS_MS).toISOString())
+          .sort()
+        setTimeWindow({ min: shifted[0], max: shifted[shifted.length - 1] })
       }
     } catch (e) {
       setErr(e.message || 'Could not read file')
@@ -761,6 +975,9 @@ function ReconcileModal({ profile, onClose, onDone }) {
         fileName: file?.name || null,
       })
       setResult(summary)
+      if (summary.time_window_min && summary.time_window_max) {
+        setTimeWindow({ min: summary.time_window_min, max: summary.time_window_max })
+      }
     } catch (e) {
       setErr(e.message || 'Reconciliation failed')
     }
@@ -781,7 +998,7 @@ function ReconcileModal({ profile, onClose, onDone }) {
         minTime: timeWindow.min,
         maxTime: timeWindow.max,
       })
-      
+
       alert("Upload successfully deleted.")
       onDone()
     } catch (e) {
@@ -870,15 +1087,15 @@ function ReconcileModal({ profile, onClose, onDone }) {
                 Insert error: {result.insertError}
               </div>
             )}
-            
+
             {result.inserted_count > 0 && (
               <div style={{ marginTop: 16, padding: 12, background: '#fef2f2', borderRadius: 8, border: '1px solid #fecaca' }}>
                 <div style={{ fontSize: 13, color: '#991b1b', marginBottom: 10 }}>
                   <i className="fas fa-exclamation-triangle" /> Uploaded the wrong file or provider?
                 </div>
-                <button 
-                  className="btn-ghost-full" 
-                  onClick={undoUpload} 
+                <button
+                  className="btn-ghost-full"
+                  onClick={undoUpload}
                   disabled={deleting}
                   style={{ background: '#fff', color: '#dc2626', borderColor: '#fca5a5', width: '100%' }}
                 >
@@ -941,12 +1158,12 @@ function ManageImportsModal({ stationId, onClose, onDeleted }) {
 
   async function handleDelete(run) {
     const confirmMsg = `Are you sure you want to delete this ${run.provider.toUpperCase()} upload?\n\nFile: ${run.file_name || 'Unknown'}\nRows: ${run.total_rows}\nDate: ${new Date(run.created_at).toLocaleString()}\n\nThis will delete the ${run.inserted_count} pending transactions generated by this upload.`
-    
+
     if (!window.confirm(confirmMsg)) return
 
     setDeletingId(run.id)
     setErr('')
-    
+
     try {
       await deleteReconciliationRun(run.id, stationId)
       await loadRuns()
@@ -1004,8 +1221,8 @@ function ManageImportsModal({ stationId, onClose, onDeleted }) {
                     </td>
                     <td>{run.inserted_count}</td>
                     <td>
-                      <button 
-                        className="btn-tiny" 
+                      <button
+                        className="btn-tiny"
                         style={{ background: '#fee2e2', color: '#dc2626', border: '1px solid #fca5a5' }}
                         onClick={() => handleDelete(run)}
                         disabled={deletingId === run.id}

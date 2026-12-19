@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import * as XLSX from 'xlsx'
 import { supabase } from '../supabase'
 import { todayEAT, eatToISO, addDaysEAT } from '../lib/time'
@@ -7,17 +7,21 @@ export default function FuelCards({ profile }) {
   const user = profile?.user
   const powers = profile?.powers || {}
   const role = user?.role || 'attendant'
-  
+
   const isCompanyPhone = role === 'company_phone'
   const isManager = ['admin', 'manager', 'supervisor'].includes(role)
-  
+
   const canUpload = !isCompanyPhone && (isManager || role === 'ambassador' || powers.upload_fuelcards)
   const canDownload = !isCompanyPhone && (isManager || powers.export_performance)
+  const canReassign = isManager
 
   const [tab, setTab] = useState('overview')
   const [loading, setLoading] = useState(true)
+  const [firstLoad, setFirstLoad] = useState(true)
   const [errorMsg, setErrorMsg] = useState('')
-  
+  const [live, setLive] = useState(false)
+  const [lastSync, setLastSync] = useState(null)
+
   // Modals
   const [openUpload, setOpenUpload] = useState(null)
   const [openReconcile, setOpenReconcile] = useState(false)
@@ -29,7 +33,7 @@ export default function FuelCards({ profile }) {
     toDate: today,
     fromTime: '',
     toTime: '',
-    uploadIds: null // NEW: Stores the specific upload files for the shift
+    uploadIds: null
   })
 
   const [salesRows, setSalesRows] = useState([])
@@ -38,6 +42,8 @@ export default function FuelCards({ profile }) {
   const [staffCodes, setStaffCodes] = useState({})
   const [staffRoles, setStaffRoles] = useState({})
   const [uploads, setUploads] = useState([])
+
+  const loadSeq = useRef(0)
 
   // --- QUICK SET TO CURRENT SHIFT ---
   async function setToActiveShift() {
@@ -56,8 +62,7 @@ export default function FuelCards({ profile }) {
       const s = openShifts[0]
       const openedAt = new Date(s.opened_at)
       const endedAt = s.closed_at ? new Date(s.closed_at) : new Date()
-      
-      // Find all files uploaded during this shift's time window
+
       const { data: shiftUploads } = await supabase
         .from('card_uploads')
         .select('id')
@@ -72,7 +77,7 @@ export default function FuelCards({ profile }) {
         fromTime: openedAt.toTimeString().slice(0, 5),
         toDate: endedAt.toISOString().slice(0, 10),
         toTime: endedAt.toTimeString().slice(0, 5),
-        uploadIds: ids // Save these to filter by
+        uploadIds: ids
       })
     } else {
       alert('No active shift found.')
@@ -81,8 +86,9 @@ export default function FuelCards({ profile }) {
   }
 
   // --- LOAD DATA ---
-  async function loadAll() {
-    setLoading(true)
+  const loadAll = useCallback(async () => {
+    const seq = ++loadSeq.current
+    if (firstLoad) setLoading(true)
     setErrorMsg('')
 
     if (!user?.station_id) {
@@ -94,30 +100,30 @@ export default function FuelCards({ profile }) {
     try {
       let windowStartISO, windowEndISO
 
-      // 1. If we have specific upload IDs (from Current Shift), ONLY show those files.
-      // 2. Otherwise, use the date/time picker.
       if (filters.uploadIds && filters.uploadIds.length > 0) {
-        
-        // Fetch Sales by Upload ID
         const { data: s } = await supabase
           .from('card_sales')
           .select('*')
           .eq('station_id', user.station_id)
           .in('upload_id', filters.uploadIds)
           .order('txn_at', { ascending: false })
-        setSalesRows(s || [])
+        if (seq === loadSeq.current) setSalesRows(s || [])
 
-        // Fetch Top-ups by Upload ID
         const { data: t } = await supabase
           .from('card_topups')
           .select('*')
           .eq('station_id', user.station_id)
           .in('upload_id', filters.uploadIds)
           .order('txn_at', { ascending: false })
-        setTopupRows(t || [])
+        if (seq === loadSeq.current) setTopupRows(t || [])
 
+        const { data: au } = await supabase
+          .from('app_users')
+          .select('*')
+          .eq('station_id', user.station_id)
+          .order('txn_at', { ascending: false })
+        if (seq === loadSeq.current) setAppUsers(au || [])
       } else {
-        // Fallback to standard time filter
         const tf = filters.fromTime
         const tt = filters.toTime
         const fromDate = filters.fromDate
@@ -159,7 +165,7 @@ export default function FuelCards({ profile }) {
           .gte('txn_at', windowStartISO)
           .lte('txn_at', windowEndISO)
           .order('txn_at', { ascending: false })
-        setSalesRows(s || [])
+        if (seq === loadSeq.current) setSalesRows(s || [])
 
         const { data: t } = await supabase
           .from('card_topups')
@@ -168,67 +174,61 @@ export default function FuelCards({ profile }) {
           .gte('txn_at', windowStartISO)
           .lte('txn_at', windowEndISO)
           .order('txn_at', { ascending: false })
-        setTopupRows(t || [])
+        if (seq === loadSeq.current) setTopupRows(t || [])
+
+        const { data: au } = await supabase
+          .from('app_users')
+          .select('*')
+          .eq('station_id', user.station_id)
+          .gte('txn_at', windowStartISO)
+          .lte('txn_at', windowEndISO)
+          .order('txn_at', { ascending: false })
+        let finalAppUsers = au || []
+
+        if (finalAppUsers.length === 0 && (s || []).length > 0) {
+          finalAppUsers = (s || [])
+            .filter(r => String(r.staff_name || '').replace(/\s+/g, '').toLowerCase().includes('appuser'))
+            .map(sr => ({
+              id: sr.txn_id,
+              txn_id: sr.txn_id,
+              card_number: sr.card_number,
+              customer_name: sr.customer_name,
+              amount: sr.original_amount,
+              txn_at: sr.txn_at,
+              claimed_by: null,
+              is_fallback: true
+            }))
+        }
+        if (seq === loadSeq.current) setAppUsers(finalAppUsers)
       }
 
-      // 3. Fetch Uploads Log (always last 20)
       const { data: u } = await supabase
         .from('card_uploads')
         .select('*')
         .eq('station_id', user.station_id)
         .order('uploaded_at', { ascending: false })
         .limit(20)
-      setUploads(u || [])
+      if (seq === loadSeq.current) setUploads(u || [])
 
-      // 4. Fetch App Users (filtering by the same logic)
-      let auQuery = supabase.from('app_users').select('*').eq('station_id', user.station_id)
-      
-      if (filters.uploadIds && filters.uploadIds.length > 0) {
-         // App users don't have upload_id, so we fall back to time window based on the shift
-         auQuery = auQuery.gte('txn_at', windowStartISO).lte('txn_at', windowEndISO)
-      } else {
-         auQuery = auQuery.gte('txn_at', windowStartISO).lte('txn_at', windowEndISO)
-      }
-
-      const { data: au } = await auQuery.order('txn_at', { ascending: false })
-      let finalAppUsers = au || []
-
-      if (finalAppUsers.length === 0 && salesRows.length > 0) {
-        finalAppUsers = salesRows
-          .filter(r => String(r.staff_name || '').replace(/\s+/g, '').toLowerCase().includes('appuser'))
-          .map(s => ({
-            id: s.txn_id,
-            txn_id: s.txn_id,
-            card_number: s.card_number,
-            customer_name: s.customer_name,
-            amount: s.original_amount,
-            txn_at: s.txn_at,
-            claimed_by: null,
-            is_fallback: true
-          }))
-      }
-      setAppUsers(finalAppUsers)
-
-      // 5. Fetch Staff Codes & Roles
       const { data: codes } = await supabase
         .from('staff_codes')
         .select('user_id, code, color')
         .eq('station_id', user.station_id)
-      
+
       const { data: staff } = await supabase
         .from('users')
         .select('id, name, role')
         .eq('station_id', user.station_id)
-      
+
       const userMap = {}
       const roleMap = {}
-      ;(staff || []).forEach(u => { 
+      ;(staff || []).forEach(u => {
         if (u?.id) {
           userMap[u.id] = u.name || 'Staff'
           roleMap[u.name || 'Staff'] = u.role || 'attendant'
         }
       })
-      
+
       const codeMap = {}
       ;(codes || []).forEach(c => {
         if (c?.user_id) {
@@ -239,20 +239,95 @@ export default function FuelCards({ profile }) {
           }
         }
       })
-      setStaffCodes(codeMap)
-      setStaffRoles(roleMap)
 
+      if (seq === loadSeq.current) {
+        setStaffCodes(codeMap)
+        setStaffRoles(roleMap)
+        setLastSync(new Date())
+      }
     } catch (e) {
-      console.error("Crash caught:", e)
-      setErrorMsg(e.message || 'Could not load data')
+      console.error('Crash caught:', e)
+      if (seq === loadSeq.current) setErrorMsg(e.message || 'Could not load data')
     }
-    setLoading(false)
-  }
+    if (seq === loadSeq.current) {
+      setLoading(false)
+      setFirstLoad(false)
+    }
+  }, [
+    user?.station_id,
+    filters.fromDate,
+    filters.toDate,
+    filters.fromTime,
+    filters.toTime,
+    filters.uploadIds,
+    firstLoad
+  ])
 
-  // Trigger load when user or filters change
-  useEffect(() => { 
-    loadAll() 
-  }, [user?.station_id, filters.fromDate, filters.toDate, filters.fromTime, filters.toTime, filters.uploadIds])
+  useEffect(() => { loadAll() }, [loadAll])
+
+  // ============================================================
+  // REALTIME: live updates without refresh
+  // ============================================================
+  useEffect(() => {
+    if (!user?.station_id) return
+
+    let reloadTimer = null
+    const scheduleReload = () => {
+      if (reloadTimer) clearTimeout(reloadTimer)
+      reloadTimer = setTimeout(() => { loadAll() }, 300)
+    }
+
+    const channel = supabase
+      .channel(`live-fuelcards-${user.station_id}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'app_users', filter: `station_id=eq.${user.station_id}` },
+        (payload) => {
+          setAppUsers(prev => {
+            if (!prev.length) return prev
+            if (payload.eventType === 'UPDATE') {
+              const next = payload.new
+              return prev.map(r => (r.txn_id === next.txn_id ? { ...r, ...next } : r))
+            }
+            if (payload.eventType === 'INSERT') {
+              return prev.some(r => r.txn_id === payload.new.txn_id)
+                ? prev.map(r => (r.txn_id === payload.new.txn_id ? { ...r, ...payload.new } : r))
+                : [payload.new, ...prev]
+            }
+            if (payload.eventType === 'DELETE') {
+              return prev.filter(r => r.txn_id !== payload.old.txn_id)
+            }
+            return prev
+          })
+          scheduleReload()
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'card_sales', filter: `station_id=eq.${user.station_id}` },
+        scheduleReload
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'card_topups', filter: `station_id=eq.${user.station_id}` },
+        scheduleReload
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'card_uploads', filter: `station_id=eq.${user.station_id}` },
+        scheduleReload
+      )
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') setLive(true)
+        else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') setLive(false)
+      })
+
+    return () => {
+      if (reloadTimer) clearTimeout(reloadTimer)
+      supabase.removeChannel(channel)
+      setLive(false)
+    }
+  }, [user?.station_id, loadAll])
 
   // --- MAIN STATS ---
   const stats = useMemo(() => {
@@ -267,14 +342,13 @@ export default function FuelCards({ profile }) {
       const amt = Number(r?.original_amount || 0)
       totalLiters += Number(r?.quantity || 0)
       totalSalesAmt += amt
-
-      const role = staffRoles[r.staff_name] || 'attendant'
-      if (role === 'ambassador') ambassadorSales += amt
+      const role2 = staffRoles[r.staff_name] || 'attendant'
+      if (role2 === 'ambassador') ambassadorSales += amt
       else attendantSales += amt
     })
 
     topupRows.forEach(r => {
-      const amt = Number(r?.top_up_amount || r?.amount || 0) 
+      const amt = Number(r?.top_up_amount || r?.amount || 0)
       totalTopupAmt += amt
       if (amt >= 100000) bigTopups++
     })
@@ -282,15 +356,14 @@ export default function FuelCards({ profile }) {
     return { totalLiters, totalSalesAmt, totalTopupAmt, bigTopups, ambassadorSales, attendantSales }
   }, [salesRows, topupRows, staffRoles])
 
-  // --- CHART DATA (Top 5 Staff) ---
+  // --- CHART DATA ---
   const chartData = useMemo(() => {
     const map = {}
     const isAppUser = (name) => String(name || '').replace(/\s+/g, '').toLowerCase().includes('appuser')
 
     salesRows.forEach(r => {
       const rawName = String(r?.staff_name || '').trim()
-      if (isAppUser(rawName)) return 
-
+      if (isAppUser(rawName)) return
       const name = rawName || 'Unknown'
       if (!map[name]) map[name] = { name, sales: 0, topups: 0 }
       map[name].sales += Number(r?.original_amount || 0)
@@ -298,16 +371,15 @@ export default function FuelCards({ profile }) {
 
     topupRows.forEach(r => {
       const rawName = String(r?.staff_name || '').trim()
-      if (isAppUser(rawName)) return 
-
+      if (isAppUser(rawName)) return
       const name = rawName || 'Unknown'
       if (!map[name]) map[name] = { name, sales: 0, topups: 0 }
       map[name].topups += Number(r?.top_up_amount || r?.amount || 0)
     })
 
-    const sorted = Object.values(map).sort((a,b) => b.sales - a.sales).slice(0, 5)
+    const sorted = Object.values(map).sort((a, b) => b.sales - a.sales).slice(0, 5)
     const maxVal = Math.max(...sorted.map(s => Math.max(s.sales, s.topups)), 1)
-    
+
     return sorted.map(s => ({
       ...s,
       salesPct: (s.sales / maxVal) * 100,
@@ -322,11 +394,9 @@ export default function FuelCards({ profile }) {
 
     salesRows.forEach(r => {
       const rawName = String(r?.staff_name || '').trim()
-      if (isAppUser(rawName)) return 
-
+      if (isAppUser(rawName)) return
       const name = rawName || 'Unknown'
       if (!map[name]) map[name] = { name, salesAmt: 0, liters: 0, topupAmt: 0, cards: new Set() }
-      
       map[name].salesAmt += Number(r?.original_amount || 0)
       map[name].liters += Number(r?.quantity || 0)
       if (r?.card_number) map[name].cards.add(r.card_number)
@@ -334,8 +404,7 @@ export default function FuelCards({ profile }) {
 
     topupRows.forEach(r => {
       const rawName = String(r?.staff_name || '').trim()
-      if (isAppUser(rawName)) return 
-
+      if (isAppUser(rawName)) return
       const name = rawName || 'Unknown'
       if (!map[name]) map[name] = { name, salesAmt: 0, liters: 0, topupAmt: 0, cards: new Set() }
       map[name].topupAmt += Number(r?.top_up_amount || r?.amount || 0)
@@ -345,17 +414,59 @@ export default function FuelCards({ profile }) {
       ...s,
       cardsCount: s.cards.size,
       difference: s.salesAmt - s.topupAmt
-    })).sort((a,b) => b.salesAmt - a.salesAmt)
+    })).sort((a, b) => b.salesAmt - a.salesAmt)
   }, [salesRows, topupRows])
 
+  // Optimistic patch helper — updates a single app_users row in state immediately
+  function patchAppUser(patch) {
+    if (!patch || !patch.txn_id) return
+    setAppUsers(prev =>
+      prev.map(r => (r.txn_id === patch.txn_id ? { ...r, ...patch } : r))
+    )
+  }
+
+  // Called by child tables after claim/reassign/unassign
+  function handleAppUserChanged(patch) {
+    if (patch) patchAppUser(patch)
+    loadAll()
+  }
+
   if (!user) return <div className="drops-empty">Loading…</div>
+  if (firstLoad && loading) return <div className="drops-empty">Loading…</div>
 
   return (
     <div className="fuelcards-screen">
       <div className="fuelcards-head">
         <div>
-          <h3>Fuel Cards</h3>
-          <div className="sub">Sales, Top-ups, and App User claims</div>
+          <h3>
+            Fuel Cards
+            {loading && !firstLoad && (
+              <span style={{ marginLeft: 12, fontSize: 12, color: '#8ba0b9', fontWeight: 400 }}>
+                <i className="fas fa-sync fa-spin" /> refreshing…
+              </span>
+            )}
+            <span
+              title={live ? 'Live updates connected' : 'Live updates offline'}
+              style={{
+                display: 'inline-block',
+                marginLeft: 10,
+                width: 8,
+                height: 8,
+                borderRadius: '50%',
+                background: live ? '#10b981' : '#94a3b8',
+                boxShadow: live ? '0 0 0 4px rgba(16,185,129,0.18)' : 'none',
+                verticalAlign: 'middle',
+              }}
+            />
+          </h3>
+          <div className="sub">
+            Sales, Top-ups, and App User claims
+            {lastSync && (
+              <span style={{ marginLeft: 8, color: '#94a3b8' }}>
+                · synced {lastSync.toLocaleTimeString('en-GB', { hour12: false })}
+              </span>
+            )}
+          </div>
         </div>
         <div className="fuelcards-actions">
           {canUpload && (
@@ -366,9 +477,9 @@ export default function FuelCards({ profile }) {
               <button className="btn-primary" onClick={() => setOpenUpload('topups')}>
                 <i className="fas fa-upload" /> Top-ups
               </button>
-              <button 
-                className="btn-ghost" 
-                style={{ color: '#2563eb', borderColor: '#2563eb' }} 
+              <button
+                className="btn-ghost"
+                style={{ color: '#2563eb', borderColor: '#2563eb' }}
                 onClick={() => setOpenReconcile(true)}
               >
                 <i className="fas fa-balance-scale" /> Reconcile
@@ -380,27 +491,27 @@ export default function FuelCards({ profile }) {
 
       {/* DATE AND TIME FILTERS */}
       <div className="staff-filters" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
-        
+
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <span style={{ fontSize: 13, fontWeight: 600, color: '#6b85a0' }}>From:</span>
-          <input type="date" value={filters.fromDate} onChange={e => setFilters({...filters, fromDate: e.target.value, uploadIds: null})} style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #e2e8f0' }} />
-          <input type="time" value={filters.fromTime} onChange={e => setFilters({...filters, fromTime: e.target.value, uploadIds: null})} style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #e2e8f0' }} />
+          <input type="date" value={filters.fromDate} onChange={e => setFilters({ ...filters, fromDate: e.target.value, uploadIds: null })} style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #e2e8f0' }} />
+          <input type="time" value={filters.fromTime} onChange={e => setFilters({ ...filters, fromTime: e.target.value, uploadIds: null })} style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #e2e8f0' }} />
         </div>
-        
+
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <span style={{ fontSize: 13, fontWeight: 600, color: '#6b85a0' }}>To:</span>
-          <input type="date" value={filters.toDate} onChange={e => setFilters({...filters, toDate: e.target.value, uploadIds: null})} style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #e2e8f0' }} />
-          <input type="time" value={filters.toTime} onChange={e => setFilters({...filters, toTime: e.target.value, uploadIds: null})} style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #e2e8f0' }} />
+          <input type="date" value={filters.toDate} onChange={e => setFilters({ ...filters, toDate: e.target.value, uploadIds: null })} style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #e2e8f0' }} />
+          <input type="time" value={filters.toTime} onChange={e => setFilters({ ...filters, toTime: e.target.value, uploadIds: null })} style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #e2e8f0' }} />
         </div>
 
         <button className="btn-ghost btn-sm" onClick={setToActiveShift} style={{ background: filters.uploadIds ? '#10b981' : '#d1fae5', color: filters.uploadIds ? '#fff' : '#065f46' }}>
           <i className="fas fa-clock" /> Current Shift
         </button>
-        
+
         <button className="btn-ghost btn-sm" onClick={() => setFilters({ fromDate: today, toDate: today, fromTime: '', toTime: '', uploadIds: null })}>
           Today
         </button>
-        
+
         <button className="btn-ghost btn-sm" onClick={loadAll}><i className="fas fa-sync" /></button>
       </div>
 
@@ -423,7 +534,7 @@ export default function FuelCards({ profile }) {
 
       {errorMsg && <div className="auth-err" style={{ margin: '0 32px 20px' }}>{errorMsg}</div>}
 
-      {loading ? (
+      {firstLoad && loading ? (
         <div className="drops-empty">Loading…</div>
       ) : tab === 'overview' ? (
         <div style={{ padding: '0 32px 32px' }}>
@@ -440,7 +551,7 @@ export default function FuelCards({ profile }) {
 
           <div className="card" style={{ padding: 24 }}>
             <h3 style={{ marginBottom: 24 }}>Top 5 Staff Performance (Sales vs Top-ups)</h3>
-            
+
             {chartData.length === 0 ? (
               <div className="drops-empty">No data for this range.</div>
             ) : (
@@ -505,12 +616,13 @@ export default function FuelCards({ profile }) {
           </table>
         </div>
       ) : tab === 'app-users' ? (
-        <AppUsersTable 
-          appUsers={appUsers} 
-          staffCodes={staffCodes} 
-          profile={profile} 
-          onClaimed={loadAll} 
+        <AppUsersTable
+          appUsers={appUsers}
+          staffCodes={staffCodes}
+          profile={profile}
+          onClaimed={handleAppUserChanged}
           canDownload={canDownload}
+          canReassign={canReassign}
         />
       ) : (
         <div className="drops-table-wrap">
@@ -527,7 +639,7 @@ export default function FuelCards({ profile }) {
             <tbody>
               {uploads.map(u => (
                 <tr key={u.id}>
-                  <td>{new Date(u.uploaded_at).toLocaleString('en-GB', { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' })}</td>
+                  <td>{new Date(u.uploaded_at).toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</td>
                   <td><span className={`pill ${u.file_type === 'sales' ? 'blue' : 'green'}`}>{u.file_type}</span></td>
                   <td>{u.file_name || '—'}</td>
                   <td>{u.row_count}</td>
@@ -547,19 +659,18 @@ export default function FuelCards({ profile }) {
           profile={profile}
           fileType={openUpload}
           onClose={() => setOpenUpload(null)}
-          onSaved={async (dateFrom, dateTo) => { 
+          onSaved={async (dateFrom, dateTo) => {
             setOpenUpload(null)
-            // Force the filter to jump to the uploaded file's full date range
             if (dateFrom && dateTo) {
-              setFilters({ 
-                fromDate: dateFrom, 
-                toDate: dateTo, 
-                fromTime: '', 
+              setFilters({
+                fromDate: dateFrom,
+                toDate: dateTo,
+                fromTime: '',
                 toTime: '',
                 uploadIds: null
               })
             }
-            await loadAll() 
+            await loadAll()
           }}
         />
       )}
@@ -578,8 +689,10 @@ export default function FuelCards({ profile }) {
 /* ============================================================
    APP USERS TABLE
    ============================================================ */
-function AppUsersTable({ appUsers, staffCodes, profile, onClaimed, canDownload }) {
+function AppUsersTable({ appUsers, staffCodes, profile, onClaimed, canDownload, canReassign }) {
   const [openClaim, setOpenClaim] = useState(null)
+  const [openReassign, setOpenReassign] = useState(null)
+  const [openUnassign, setOpenUnassign] = useState(null)
   const [view, setView] = useState('grouped')
 
   const grouped = useMemo(() => {
@@ -601,7 +714,7 @@ function AppUsersTable({ appUsers, staffCodes, profile, onClaimed, canDownload }
       map[key].count++
       map[key].rows.push(u)
     })
-    return Object.values(map).sort((a,b) => b.total - a.total)
+    return Object.values(map).sort((a, b) => b.total - a.total)
   }, [appUsers, staffCodes])
 
   function download() {
@@ -609,7 +722,7 @@ function AppUsersTable({ appUsers, staffCodes, profile, onClaimed, canDownload }
       u.txn_id, u.customer_name, u.card_number, u.amount,
       u.claimed_by ? staffCodes[u.claimed_by]?.name || 'Claimed' : 'Unclaimed'
     ])
-    const csv = "Txn ID,Customer,Card,Amount,Status\n" + rows.map(r => r.join(',')).join('\n')
+    const csv = 'Txn ID,Customer,Card,Amount,Status\n' + rows.map(r => r.join(',')).join('\n')
     const blob = new Blob([csv], { type: 'text/csv' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a'); a.href = url; a.download = 'app-users.csv'; a.click()
@@ -620,9 +733,9 @@ function AppUsersTable({ appUsers, staffCodes, profile, onClaimed, canDownload }
       <div className="staff-filters" style={{ paddingTop: 0 }}>
         <button className={`btn-ghost btn-sm ${view === 'grouped' ? 'active' : ''}`} onClick={() => setView('grouped')}>By Attendant</button>
         <button className={`btn-ghost btn-sm ${view === 'all' ? 'active' : ''}`} onClick={() => setView('all')}>All Transactions</button>
-        
+
         <div style={{ flex: 1 }}></div>
-        
+
         {canDownload && (
           <button className="btn-ghost btn-sm" onClick={download}><i className="fas fa-download" /> Download CSV</button>
         )}
@@ -643,9 +756,9 @@ function AppUsersTable({ appUsers, staffCodes, profile, onClaimed, canDownload }
               {grouped.map(g => (
                 <tr key={g.id}>
                   <td>
-                    <span style={{ 
-                      display: 'inline-block', width: 10, height: 10, borderRadius: '50%', 
-                      background: g.color, marginRight: 8 
+                    <span style={{
+                      display: 'inline-block', width: 10, height: 10, borderRadius: '50%',
+                      background: g.color, marginRight: 8
                     }} />
                     <strong style={{ color: g.id === 'unclaimed' ? '#dc2626' : '#0b1a2e' }}>{g.name}</strong>
                   </td>
@@ -679,7 +792,7 @@ function AppUsersTable({ appUsers, staffCodes, profile, onClaimed, canDownload }
               {appUsers.map(u => {
                 const isClaimed = !!u.claimed_by
                 const codeObj = isClaimed ? staffCodes[u.claimed_by] : null
-                
+
                 return (
                   <tr key={u.txn_id}>
                     <td><span className="code-pill">{u.txn_id}</span></td>
@@ -701,6 +814,25 @@ function AppUsersTable({ appUsers, staffCodes, profile, onClaimed, canDownload }
                           <i className="fas fa-hand-paper" /> Claim
                         </button>
                       )}
+                      {canReassign && isClaimed && (
+                        <>
+                          <button
+                            className="btn-tiny"
+                            onClick={() => setOpenReassign(u)}
+                            title="Reassign"
+                          >
+                            <i className="fas fa-user-edit" />
+                          </button>
+                          <button
+                            className="btn-tiny"
+                            style={{ marginLeft: 6, background: '#fef3c7', color: '#92400e', border: '1px solid #fcd34d' }}
+                            onClick={() => setOpenUnassign(u)}
+                            title="Unassign"
+                          >
+                            <i className="fas fa-user-minus" />
+                          </button>
+                        </>
+                      )}
                     </td>
                   </tr>
                 )
@@ -714,11 +846,40 @@ function AppUsersTable({ appUsers, staffCodes, profile, onClaimed, canDownload }
       )}
 
       {openClaim && (
-        <ClaimAppUserModal 
-          appUser={openClaim} 
+        <ClaimAppUserModal
+          appUser={openClaim}
           profile={profile}
-          onClose={() => setOpenClaim(null)} 
-          onSaved={async () => { setOpenClaim(null); await onClaimed() }} 
+          onClose={() => setOpenClaim(null)}
+          onSaved={async (patch) => {
+            setOpenClaim(null)
+            onClaimed(patch)
+          }}
+        />
+      )}
+
+      {openReassign && (
+        <ReassignAppUserModal
+          appUser={openReassign}
+          profile={profile}
+          staffCodes={staffCodes}
+          onClose={() => setOpenReassign(null)}
+          onSaved={async (patch) => {
+            setOpenReassign(null)
+            onClaimed(patch)
+          }}
+        />
+      )}
+
+      {openUnassign && (
+        <UnassignAppUserModal
+          appUser={openUnassign}
+          profile={profile}
+          staffCodes={staffCodes}
+          onClose={() => setOpenUnassign(null)}
+          onSaved={async (patch) => {
+            setOpenUnassign(null)
+            onClaimed(patch)
+          }}
         />
       )}
     </>
@@ -733,7 +894,7 @@ function ClaimAppUserModal({ appUser, profile, onClose, onSaved }) {
   async function claim() {
     if (!code.trim()) { setErr('Enter your 2-digit code'); return }
     setBusy(true); setErr('')
-    
+
     const { data: sc } = await supabase
       .from('staff_codes')
       .select('user_id')
@@ -750,19 +911,27 @@ function ClaimAppUserModal({ appUser, profile, onClose, onSaved }) {
         card_number: appUser.card_number,
         customer_name: appUser.customer_name,
         amount: appUser.amount,
-        txn_at: appUser.txn_at 
+        txn_at: appUser.txn_at
       }).select()
     }
 
+    const nowIso = new Date().toISOString()
     const { error } = await supabase.from('app_users').update({
       claimed_by: sc.user_id,
-      claimed_at: new Date().toISOString(),
+      claimed_at: nowIso,
       staff_code: code.trim()
     }).eq('txn_id', appUser.txn_id).is('claimed_by', null)
 
     setBusy(false)
     if (error) { setErr(error.message); return }
-    onSaved()
+
+    // Optimistic patch — caller updates state immediately, then reloads
+    onSaved({
+      txn_id: appUser.txn_id,
+      claimed_by: sc.user_id,
+      staff_code: code.trim(),
+      claimed_at: nowIso
+    })
   }
 
   return (
@@ -771,18 +940,142 @@ function ClaimAppUserModal({ appUser, profile, onClose, onSaved }) {
         <h3>Claim App User</h3>
         <div className="modal-sub">{appUser.customer_name} · UGX {Number(appUser.amount || 0).toLocaleString()}</div>
         <label>Your Code</label>
-        <input 
-          type="text" 
-          maxLength={2} 
-          value={code} 
-          onChange={e => setCode(e.target.value.replace(/\D/g,'').slice(0,2))} 
-          autoFocus 
+        <input
+          type="text"
+          maxLength={2}
+          value={code}
+          onChange={e => setCode(e.target.value.replace(/\D/g, '').slice(0, 2))}
+          autoFocus
         />
         {err && <div className="auth-err">{err}</div>}
         <div className="modal-actions">
           <button className="btn-ghost-full" onClick={onClose}>Cancel</button>
           <button className="btn-primary-full" onClick={claim} disabled={busy || code.length !== 2}>
             {busy ? 'Claiming…' : 'Claim'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/* ============================================================
+   REASSIGN APP USER MODAL
+   ============================================================ */
+function ReassignAppUserModal({ appUser, profile, staffCodes, onClose, onSaved }) {
+  const [code, setCode] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+
+  async function save() {
+    if (!code.trim()) { setErr('Enter a 2-digit code'); return }
+    setBusy(true); setErr('')
+
+    const { data: sc } = await supabase
+      .from('staff_codes')
+      .select('user_id')
+      .eq('station_id', profile.user.station_id)
+      .eq('code', code.trim())
+      .maybeSingle()
+
+    if (!sc) { setErr('Invalid staff code for this station'); setBusy(false); return }
+
+    const nowIso = new Date().toISOString()
+    const { error } = await supabase.from('app_users').update({
+      claimed_by: sc.user_id,
+      claimed_at: nowIso,
+      staff_code: code.trim()
+    }).eq('txn_id', appUser.txn_id)
+
+    setBusy(false)
+    if (error) { setErr(error.message); return }
+
+    onSaved({
+      txn_id: appUser.txn_id,
+      claimed_by: sc.user_id,
+      staff_code: code.trim(),
+      claimed_at: nowIso
+    })
+  }
+
+  return (
+    <div className="modal-bg" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
+      <div className="modal">
+        <h3>Reassign App User</h3>
+        <div className="modal-sub">
+          {appUser.txn_id} · {appUser.customer_name} · UGX {Number(appUser.amount || 0).toLocaleString()}
+        </div>
+        <div className="field-hint" style={{ marginBottom: 12 }}>
+          <i className="fas fa-info-circle" /> Currently claimed by{' '}
+          <strong>{staffCodes[appUser.claimed_by]?.name || 'unknown'}</strong>.
+        </div>
+        <label>New attendant code</label>
+        <input
+          type="text" inputMode="numeric" maxLength={2}
+          value={code}
+          onChange={e => setCode(e.target.value.replace(/\D/g, '').slice(0, 2))}
+          placeholder="01" autoFocus
+        />
+        {err && <div className="auth-err">{err}</div>}
+        <div className="modal-actions">
+          <button className="btn-ghost-full" onClick={onClose}>Cancel</button>
+          <button className="btn-primary-full" onClick={save} disabled={busy || code.length !== 2}>
+            {busy ? 'Saving…' : 'Reassign'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/* ============================================================
+   UNASSIGN APP USER MODAL
+   ============================================================ */
+function UnassignAppUserModal({ appUser, profile, staffCodes, onClose, onSaved }) {
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+
+  async function confirm() {
+    setBusy(true); setErr('')
+    const { error } = await supabase.from('app_users').update({
+      claimed_by: null,
+      claimed_at: null,
+      staff_code: null
+    }).eq('txn_id', appUser.txn_id)
+
+    setBusy(false)
+    if (error) { setErr(error.message); return }
+
+    onSaved({
+      txn_id: appUser.txn_id,
+      claimed_by: null,
+      staff_code: null,
+      claimed_at: null
+    })
+  }
+
+  return (
+    <div className="modal-bg" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
+      <div className="modal">
+        <h3>Unassign App User</h3>
+        <div className="modal-sub">
+          {appUser.txn_id} · {appUser.customer_name} · UGX {Number(appUser.amount || 0).toLocaleString()}
+        </div>
+        <div className="field-hint" style={{ marginBottom: 12 }}>
+          <i className="fas fa-info-circle" /> Currently claimed by{' '}
+          <strong>{staffCodes[appUser.claimed_by]?.name || 'unknown'}</strong>.
+          Unassigning will return it to <strong>Unclaimed</strong> so any attendant can claim it again.
+        </div>
+        {err && <div className="auth-err">{err}</div>}
+        <div className="modal-actions">
+          <button className="btn-ghost-full" onClick={onClose}>Cancel</button>
+          <button
+            className="btn-primary-full"
+            onClick={confirm}
+            disabled={busy}
+            style={{ background: '#d97706' }}
+          >
+            {busy ? 'Unassigning…' : 'Unassign'}
           </button>
         </div>
       </div>
@@ -806,11 +1099,11 @@ function UploadModal({ profile, fileType, onClose, onSaved }) {
     setErr(''); setFile(f)
     try {
       let text = await f.text()
-      text = text.replace(/^\uFEFF/, '') 
-      text = text.replace(/"/g, '') 
+      text = text.replace(/^\uFEFF/, '')
+      text = text.replace(/"/g, '')
 
       const lines = text.split(/\r?\n/).filter(line => line.trim().length > 0)
-      
+
       if (lines.length < 2) { setErr('File is empty or has no data rows'); return }
 
       const dataRows = lines.slice(1).map(line => line.split(','))
@@ -818,38 +1111,38 @@ function UploadModal({ profile, fileType, onClose, onSaved }) {
       const parsed = dataRows.map(r => {
         if (fileType === 'sales') {
           return {
-            txn_id: String(r[0] || '').trim(),                     
-            txn_at: parseDate(r[1]),                        
-            customer_name: String(r[3] || '').trim(),              
-            card_number: String(r[4] || '').trim(),                
-            product_code: String(r[5] || '').trim(),               
-            product: String(r[6] || '').trim(),                    
-            quantity: num(r[7]),                            
-            original_price: num(r[8]),                      
-            discounted_price: num(r[9]),                    
-            discount: num(r[10]),                           
-            original_amount: num(r[11]),                    
-            discounted_amount: num(r[12]),                  
-            payment_method: String(r[13] || '').trim(),            
-            points: num(r[14]),                             
-            transaction_type: String(r[15] || '').trim(),          
-            staff_name: String(r[16] || '').trim(),                
-            narrative: String(r[17] || '').trim(),                 
+            txn_id: String(r[0] || '').trim(),
+            txn_at: parseDate(r[1]),
+            customer_name: String(r[3] || '').trim(),
+            card_number: String(r[4] || '').trim(),
+            product_code: String(r[5] || '').trim(),
+            product: String(r[6] || '').trim(),
+            quantity: num(r[7]),
+            original_price: num(r[8]),
+            discounted_price: num(r[9]),
+            discount: num(r[10]),
+            original_amount: num(r[11]),
+            discounted_amount: num(r[12]),
+            payment_method: String(r[13] || '').trim(),
+            points: num(r[14]),
+            transaction_type: String(r[15] || '').trim(),
+            staff_name: String(r[16] || '').trim(),
+            narrative: String(r[17] || '').trim(),
           }
         } else {
           return {
-            txn_id: String(r[0] || '').trim(),                     
-            txn_at: parseDate(r[1]),                        
-            customer_name: String(r[3] || '').trim(),              
-            card_number: String(r[4] || '').trim(),                
-            top_up_amount: num(r[5]),                       
-            prev_balance: num(r[6]),                        
-            new_balance: num(r[7]),                         
-            prev_points: num(r[8]),                         
-            new_points: num(r[9]),                          
-            transaction_type: String(r[10] || '').trim(),          
-            staff_name: String(r[11] || '').trim(),                
-            narrative: String(r[12] || '').trim(),                 
+            txn_id: String(r[0] || '').trim(),
+            txn_at: parseDate(r[1]),
+            customer_name: String(r[3] || '').trim(),
+            card_number: String(r[4] || '').trim(),
+            top_up_amount: num(r[5]),
+            prev_balance: num(r[6]),
+            new_balance: num(r[7]),
+            prev_points: num(r[8]),
+            new_points: num(r[9]),
+            transaction_type: String(r[10] || '').trim(),
+            staff_name: String(r[11] || '').trim(),
+            narrative: String(r[12] || '').trim(),
           }
         }
       }).filter(r => r.txn_at && r.txn_id)
@@ -874,8 +1167,7 @@ function UploadModal({ profile, fileType, onClose, onSaved }) {
   function parseDate(v) {
     if (v == null || v === '') return null
     const s = String(v).trim()
-    
-    // 1. Try YYYY-MM-DD (e.g. 2026-11-06)
+
     const matchYMD = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/)
     if (matchYMD) {
       const [, y, mo, d, h, mi, sec] = matchYMD
@@ -883,7 +1175,6 @@ function UploadModal({ profile, fileType, onClose, onSaved }) {
       if (!isNaN(dt.getTime())) return dt.toISOString()
     }
 
-    // 2. Try DD/MM/YYYY or MM/DD/YYYY (e.g. 06/11/2026 or 11/06/2026)
     const matchDMY = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/)
     if (matchDMY) {
       let [, p1, p2, y, h, mi, sec] = matchDMY
@@ -911,7 +1202,7 @@ function UploadModal({ profile, fileType, onClose, onSaved }) {
       const rows = preview.rows
       const dates = rows.map(r => r.txn_at).sort()
       const dateFrom = dates[0]?.slice(0, 10)
-      const dateTo = dates[dates.length-1]?.slice(0, 10)
+      const dateTo = dates[dates.length - 1]?.slice(0, 10)
 
       const { data: up, error: uErr } = await supabase
         .from('card_uploads')
@@ -943,23 +1234,23 @@ function UploadModal({ profile, fileType, onClose, onSaved }) {
       }
 
       const table = fileType === 'sales' ? 'card_sales' : 'card_topups'
-      
+
       for (let i = 0; i < rows.length; i += 200) {
         const batch = rows.slice(i, i + 200).map(r => ({ ...r, upload_id: up.id, station_id: user.station_id }))
-        
+
         const { error: bErr } = await supabase.from(table).insert(batch)
-        
-        if (bErr && bErr.message.includes("top_up_amount")) {
-           const fallbackBatch = batch.map(r => {
-             const copy = { ...r }
-             copy.amount = copy.top_up_amount
-             delete copy.top_up_amount
-             return copy
-           })
-           const { error: bErr2 } = await supabase.from(table).insert(fallbackBatch)
-           if (bErr2) throw bErr2
+
+        if (bErr && bErr.message.includes('top_up_amount')) {
+          const fallbackBatch = batch.map(r => {
+            const copy = { ...r }
+            copy.amount = copy.top_up_amount
+            delete copy.top_up_amount
+            return copy
+          })
+          const { error: bErr2 } = await supabase.from(table).insert(fallbackBatch)
+          if (bErr2) throw bErr2
         } else if (bErr) {
-           throw bErr
+          throw bErr
         }
       }
 
@@ -972,9 +1263,9 @@ function UploadModal({ profile, fileType, onClose, onSaved }) {
             card_number: r.card_number,
             customer_name: r.customer_name,
             amount: r.original_amount,
-            txn_at: r.txn_at 
+            txn_at: r.txn_at
           }))
-        
+
         if (appUserRows.length > 0) {
           await supabase.from('app_users').upsert(appUserRows, { onConflict: 'txn_id' })
         }
@@ -1011,7 +1302,7 @@ function UploadModal({ profile, fileType, onClose, onSaved }) {
               {preview.sample.map((r, i) => (
                 <div key={i} className="preview-head" style={{ gridTemplateColumns: 'repeat(7, 1fr)', fontSize: 11 }}>
                   <div className="cell">{r.txn_id}</div>
-                  <div className="cell">{String(r.txn_at).slice(0,10)}</div>
+                  <div className="cell">{String(r.txn_at).slice(0, 10)}</div>
                   <div className="cell">{r.customer_name}</div>
                   <div className="cell">{r.card_number}</div>
                   <div className="cell">{r.product || ''}</div>
@@ -1037,7 +1328,7 @@ function UploadModal({ profile, fileType, onClose, onSaved }) {
 }
 
 /* ============================================================
-   RECONCILE MODAL (Safe Insert Only)
+   RECONCILE MODAL
    ============================================================ */
 function ReconcileModal({ profile, onClose, onSaved }) {
   const user = profile.user
@@ -1053,11 +1344,11 @@ function ReconcileModal({ profile, onClose, onSaved }) {
     setErr(''); setFile(f); setResult(null)
     try {
       let text = await f.text()
-      text = text.replace(/^\uFEFF/, '') 
-      text = text.replace(/"/g, '') 
+      text = text.replace(/^\uFEFF/, '')
+      text = text.replace(/"/g, '')
 
       const lines = text.split(/\r?\n/).filter(line => line.trim().length > 0)
-      
+
       if (lines.length < 2) { setErr('File is empty or has no data rows'); return }
 
       const dataRows = lines.slice(1).map(line => line.split(','))
@@ -1097,28 +1388,27 @@ function ReconcileModal({ profile, onClose, onSaved }) {
   async function runReconcile() {
     if (!preview || preview.length === 0) return
     setBusy(true); setErr(''); setResult(null)
-    
+
     try {
       const table = fileType === 'sales' ? 'card_sales' : 'card_topups'
       const txnIds = preview.map(r => r.txn_id)
-      
+
       const { data: existing, error: fetchErr } = await supabase
         .from(table)
         .select('txn_id')
         .eq('station_id', user.station_id)
         .in('txn_id', txnIds)
-      
+
       if (fetchErr) throw fetchErr
-      
+
       const existingSet = new Set((existing || []).map(e => e.txn_id))
       const toInsert = preview.filter(r => !existingSet.has(r.txn_id))
       let insertedCount = 0
 
       if (toInsert.length > 0) {
-        // Create an upload record so we can track this reconciliation
         const dates = toInsert.map(r => r.txn_at).sort()
         const dateFrom = dates[0]?.slice(0, 10)
-        const dateTo = dates[dates.length-1]?.slice(0, 10)
+        const dateTo = dates[dates.length - 1]?.slice(0, 10)
 
         const { data: up, error: uErr } = await supabase
           .from('card_uploads')
@@ -1133,16 +1423,16 @@ function ReconcileModal({ profile, onClose, onSaved }) {
           })
           .select('id')
           .single()
-        
+
         if (uErr) throw uErr
 
-        const insertRows = toInsert.map(r => ({ 
-          ...r, 
+        const insertRows = toInsert.map(r => ({
+          ...r,
           station_id: user.station_id,
-          upload_id: up.id, // LINK TO UPLOAD
+          upload_id: up.id,
           updated_at: new Date().toISOString()
         }))
-        
+
         for (let i = 0; i < insertRows.length; i += 200) {
           const batch = insertRows.slice(i, i + 200)
           const { error } = await supabase.from(table).insert(batch)
@@ -1161,14 +1451,14 @@ function ReconcileModal({ profile, onClose, onSaved }) {
               amount: r.original_amount,
               txn_at: r.txn_at
             }))
-          
+
           if (appUserRows.length > 0) {
             await supabase.from('app_users').upsert(appUserRows, { onConflict: 'txn_id' })
           }
         }
       }
 
-      setResult({ 
+      setResult({
         total: preview.length,
         inserted: insertedCount,
         skipped: preview.length - insertedCount
@@ -1190,25 +1480,25 @@ function ReconcileModal({ profile, onClose, onSaved }) {
   function parseDate(v) {
     if (v == null || v === '') return null
     const s = String(v).trim()
-    
+
     const matchYMD = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/)
     if (matchYMD) {
       const [, y, mo, d, h, mi, sec] = matchYMD
-      const dt = new Date(Date.UTC(Number(y), Number(mo)-1, Number(d), Number(h||0), Number(mi||0), Number(sec||0)))
+      const dt = new Date(Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h || 0), Number(mi || 0), Number(sec || 0)))
       if (!isNaN(dt.getTime())) return dt.toISOString()
     }
 
     const matchDMY = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/)
     if (matchDMY) {
       let [, p1, p2, y, h, mi, sec] = matchDMY
-      p1 = Number(p1); p2 = Number(p2); y = Number(y); if(y<100) y+=2000
-      
+      p1 = Number(p1); p2 = Number(p2); y = Number(y); if (y < 100) y += 2000
+
       let d, mo
       if (p1 > 12) { d = p1; mo = p2; }
       else if (p2 > 12) { mo = p1; d = p2; }
       else { d = p1; mo = p2; }
 
-      const dt = new Date(Date.UTC(y, mo-1, d, Number(h||0), Number(mi||0), Number(sec||0)))
+      const dt = new Date(Date.UTC(y, mo - 1, d, Number(h || 0), Number(mi || 0), Number(sec || 0)))
       if (!isNaN(dt.getTime())) return dt.toISOString()
     }
 
